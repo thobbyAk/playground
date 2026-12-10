@@ -1,7 +1,14 @@
 import express, { Request, Response } from "express";
 import cookieParser from "cookie-parser";
 import dotenv from "dotenv";
-import { createSession, getSession, updateAccessToken, deleteSession } from "./sessionStore";
+import { hostname } from "os";
+import {
+  connectSessionStore,
+  createSession,
+  getSession,
+  updateAccessToken,
+  deleteSession,
+} from "./sessionStore";
 
 dotenv.config({ quiet: true });
 
@@ -13,7 +20,22 @@ const SESSION_COOKIE = "session_id";
 app.use(express.json());
 app.use(cookieParser());
 
-app.post("/bff/login", async (req: Request, res: Response) => {
+
+
+// Express 4 doesn't catch errors thrown inside async handlers, so a Redis
+// outage would leave the request hanging. Turn any error into a 503 instead.
+const handle =
+  (fn: (req: Request, res: Response) => Promise<unknown>) =>
+  (req: Request, res: Response) => {
+    fn(req, res).catch((err) => {
+      console.error("[bff] request failed:", err);
+      if (!res.headersSent) {
+        res.status(503).json({ error: "service unavailable" });
+      }
+    });
+  };
+
+app.post("/bff/login", handle(async (req, res) => {
   const { username, password } = req.body;
 
   const loginRes = await fetch(`${BACKEND_URL}/auth/login`, {
@@ -28,25 +50,25 @@ app.post("/bff/login", async (req: Request, res: Response) => {
   }
 
   const { accessToken, refreshToken } = await loginRes.json();
-  const sessionId = createSession(accessToken, refreshToken);
+  const sessionId = await createSession(accessToken, refreshToken);
 
- 
-  res.cookie(SESSION_COOKIE, sessionId, { httpOnly: true,secure: true, sameSite: "lax" });
+
+  res.cookie(SESSION_COOKIE, sessionId, { httpOnly: true, sameSite: "lax" });
   res.status(204).end();
-});
+}));
 
-app.post("/bff/logout", (req: Request, res: Response) => {
+app.post("/bff/logout", handle(async (req, res) => {
   const sessionId = req.cookies[SESSION_COOKIE];
   if (sessionId) {
-    deleteSession(sessionId);
+    await deleteSession(sessionId);
   }
   res.clearCookie(SESSION_COOKIE);
   res.status(204).end();
-});
+}));
 
-app.all("/bff/api/*", async (req: Request, res: Response) => {
+app.all("/bff/api/*", handle(async (req, res) => {
   const sessionId = req.cookies[SESSION_COOKIE];
-  const session = sessionId ? getSession(sessionId) : undefined;
+  const session = sessionId ? await getSession(sessionId) : undefined;
 
   if (!session) {
     return res.status(401).json({ error: "not logged in" });
@@ -78,21 +100,30 @@ app.all("/bff/api/*", async (req: Request, res: Response) => {
 
     if (!refreshRes.ok) {
       console.log(`[bff] refresh failed for session ${sessionId}, logging out`);
-      deleteSession(sessionId);
+      await deleteSession(sessionId);
       res.clearCookie(SESSION_COOKIE);
       return res.status(401).json({ error: "session expired, please log in again" });
     }
 
     const { accessToken } = await refreshRes.json();
-    updateAccessToken(sessionId, accessToken);
+    await updateAccessToken(sessionId, accessToken);
     console.log(`[bff] refreshed access token for session ${sessionId}, retrying`);
     backendRes = await forward(accessToken);
   }
 
   const body = await backendRes.json().catch(() => null);
   res.status(backendRes.status).json(body);
-});
+}));
 
-app.listen(PORT, () => {
-  console.log(`BFF running on http://localhost:${PORT}`);
+
+async function main() {
+  await connectSessionStore();
+  app.listen(PORT, () => {
+    console.log(`BFF running on http://localhost:${PORT}`);
+  });
+}
+
+main().catch((err) => {
+  console.error("[bff] failed to start:", err);
+  process.exit(1);
 });
